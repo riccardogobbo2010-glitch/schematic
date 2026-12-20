@@ -64,7 +64,7 @@ public final class SchemBuilderClient implements ClientModInitializer {
 					return 1;
 				}))
 				.then(ClientCommandManager.literal("status").executes(ctx -> {
-					say(BUILDER.isRunning() ? "In esecuzione, speso finora " + AuctionBuyer.fmt(BUILDER.buyer.spent) : "Fermo");
+					say(BUILDER.isRunning() ? BUILDER.status() + " | speso " + AuctionBuyer.fmt(BUILDER.buyer.spent) : "Fermo");
 					return 1;
 				}))));
 	}

@@ -24,6 +24,8 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -52,7 +54,7 @@ public final class Builder {
 	private Schematic schem;
 	private BlockPos origin;
 	private List<Schematic.Entry> order;
-	private final Map<Long, Block> want = new HashMap<>();
+	private final Long2ObjectOpenHashMap<Block> want = new Long2ObjectOpenHashMap<>();
 	private Set<Item> materials = new HashSet<>();
 	private final Set<BlockPos> scaffold = new HashSet<>();
 	private final Set<BlockPos> skipped = new HashSet<>();
@@ -70,25 +72,36 @@ public final class Builder {
 	private int strafeDir = 1;
 	private BlockPos breaking;
 	private int breakTicks;
+	private String action = "avvio";
 
 	public boolean isRunning() { return running; }
 	public Schematic schematic() { return schem; }
 
 	public void start(MinecraftClient mc, Schematic s, BlockPos customOrigin) {
 		this.schem = s;
+		this.origin = customOrigin != null ? customOrigin : mc.player.getBlockPos();
 		List<Schematic.Entry> clear = new ArrayList<>(), build = new ArrayList<>();
 		for (Schematic.Entry e : s.blocks()) {
-			if (e.block() == Blocks.AIR) { if (Config.get().clearAir) clear.add(e); }
-			else build.add(e);
+			if (e.block() == Blocks.AIR) {
+				if (!Config.get().clearAir) continue;
+				// tiene solo le celle da liberare: non vuote ora, oppure in chunk non ancora caricati
+				BlockPos p = origin.add(e.x(), e.y(), e.z());
+				if (mc.world.getChunkManager().isChunkLoaded(p.getX() >> 4, p.getZ() >> 4)) {
+					BlockState st = mc.world.getBlockState(p);
+					if (st.isAir() || st.isReplaceable()) continue;
+				}
+				clear.add(e);
+			} else build.add(e);
 		}
-		// prima si scava dall'alto verso il basso, poi si costruisce dal basso verso l'alto
-		clear.sort(Comparator.<Schematic.Entry>comparingInt(Schematic.Entry::y).reversed()
-				.thenComparingInt(Schematic.Entry::z).thenComparingInt(Schematic.Entry::x));
+		// scavo: dall'alto verso il basso; costruzione: dal basso verso l'alto. In ogni strato percorso a serpentina.
+		clear.sort(Comparator.<Schematic.Entry>comparingInt(Schematic.Entry::y).reversed().thenComparingInt(Schematic.Entry::z)
+				.thenComparingInt(e -> (e.z() & 1) == 0 ? e.x() : -e.x()));
+		build.sort(Comparator.<Schematic.Entry>comparingInt(Schematic.Entry::y).thenComparingInt(Schematic.Entry::z)
+				.thenComparingInt(e -> (e.z() & 1) == 0 ? e.x() : -e.x()));
 		List<Schematic.Entry> all = new ArrayList<>(clear.size() + build.size());
 		all.addAll(clear);
 		all.addAll(build);
 		this.order = all;
-		this.origin = customOrigin != null ? customOrigin : mc.player.getBlockPos();
 		this.idx = 0;
 		this.cooldown = 0;
 		this.now = 0;
@@ -144,7 +157,10 @@ public final class Builder {
 		if (eat(mc)) { lastActivity = now; return; }
 		if (dropJunk(mc)) { lastActivity = now; return; }
 
-		while (idx < order.size() && isDone(mc, order.get(idx))) idx++;
+		int adv = 0;
+		while (idx < order.size() && adv < 4000 && isDone(mc, order.get(idx))) { idx++; adv++; }
+		if (adv >= 4000) return; // continua al prossimo tick, senza bloccare il gioco
+
 		if (idx >= order.size()) {
 			if (cleanup(mc)) { lastActivity = now; return; }
 			pl.playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0f, 1.0f);
@@ -152,14 +168,19 @@ public final class Builder {
 			return;
 		}
 
+		if (now % 100 == 0) msg(mc, status());
+
 		double reach = Config.get().reach;
-		int limit = Math.min(order.size(), idx + 2048);
+		double r2 = reach * reach;
+		Vec3d eye = pl.getEyePos();
+		int limit = Math.min(order.size(), idx + 512);
 		boolean anyReach = false;
 		for (int i = idx; i < limit; i++) {
 			Schematic.Entry e = order.get(i);
+			if (!within(eye, e, r2)) continue;
 			if (isDone(mc, e)) continue;
-			BlockPos pos = origin.add(e.x(), e.y(), e.z());
-			if (pl.getEyePos().distanceTo(Vec3d.ofCenter(pos)) <= reach) { anyReach = true; break; }
+			anyReach = true;
+			break;
 		}
 
 		if (!anyReach) {
@@ -179,11 +200,22 @@ public final class Builder {
 
 		for (int i = idx; i < limit; i++) {
 			Schematic.Entry e = order.get(i);
+			if (!within(eye, e, r2)) continue;
 			BlockPos pos = origin.add(e.x(), e.y(), e.z());
 			if (skipped.contains(pos) || isDone(mc, e)) continue;
-			if (pl.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > reach) continue;
 			if (act(mc, e, pos)) { lastActivity = now; return; }
 		}
+	}
+
+	public String status() {
+		return "stato: " + action + " | " + Math.min(idx, order.size()) + "/" + order.size() + " celle";
+	}
+
+	private boolean within(Vec3d eye, Schematic.Entry e, double r2) {
+		double dx = origin.getX() + e.x() + 0.5 - eye.x;
+		double dy = origin.getY() + e.y() + 0.5 - eye.y;
+		double dz = origin.getZ() + e.z() + 0.5 - eye.z;
+		return dx * dx + dy * dy + dz * dz <= r2;
 	}
 
 	// ------------------------------------------------------------------ azioni
@@ -223,13 +255,14 @@ public final class Builder {
 		if (slot < 0) {
 			int missing = remaining(mc, item) - count(mc.player.getInventory(), item);
 			int n = Math.max(1, Math.min(missing, Config.get().buyBatch));
+			action = "compro " + item.getName().getString();
 			msg(mc, "Mancano " + n + "x " + item.getName().getString() + ": cerco all'asta...");
 			buyer.request(item, n);
 			return true;
 		}
 
 		// 3) mettere l'oggetto in mano
-		if (!selectSlotIndex(mc, slot)) return true;
+		if (!selectSlotIndex(mc, slot, 1)) return true;
 
 		// 4) non piazzare dentro se stessi
 		if (mc.player.getBoundingBox().intersects(new Box(pos))) { stepAside = 10; return true; }
@@ -241,6 +274,7 @@ public final class Builder {
 			if (ns.isAir() || ns.isReplaceable() || !ns.getFluidState().isEmpty()) continue;
 			Direction face = d.getOpposite();
 			Vec3d hitPos = Vec3d.ofCenter(np).add(face.getOffsetX() * 0.5, face.getOffsetY() * 0.5, face.getOffsetZ() * 0.5);
+			action = "piazzo " + e.block().getName().getString() + " a " + pos.toShortString();
 			mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hitPos, face, np, false));
 			mc.player.swingHand(Hand.MAIN_HAND);
 			return true;
@@ -259,7 +293,8 @@ public final class Builder {
 			float sp = st.getMiningSpeedMultiplier(bs);
 			if (sp > bestSpeed) { bestSpeed = sp; best = i; }
 		}
-		if (best >= 0 && !selectSlotIndex(mc, best)) return;
+		if (best >= 0 && !selectSlotIndex(mc, best, 0)) return;
+		action = "rompo " + pos.toShortString();
 		mc.interactionManager.updateBlockBreakingProgress(pos, Direction.UP);
 		mc.player.swingHand(Hand.MAIN_HAND);
 	}
@@ -303,6 +338,7 @@ public final class Builder {
 		double dx = t.x - pl.getX(), dz = t.z - pl.getZ();
 		float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
 		pl.setYaw(yaw);
+		action = "cammino verso " + BlockPos.ofFloored(t).toShortString();
 		press(mc.options.forwardKey);
 
 		if (strafe > 0) {
@@ -342,6 +378,7 @@ public final class Builder {
 	/** Sale di un blocco alla volta piazzando scaffolding sotto i piedi. */
 	private void pillar(MinecraftClient mc) {
 		ClientPlayerEntity pl = mc.player;
+		action = "salgo con un pilastro";
 		int si = findScaffold(pl.getInventory(), true);
 		if (si < 0) si = findScaffold(pl.getInventory(), false);
 		if (si < 0) {
@@ -349,7 +386,7 @@ public final class Builder {
 			buyer.request(Items.COBBLESTONE, 64);
 			return;
 		}
-		if (!selectSlotIndex(mc, si)) return;
+		if (!selectSlotIndex(mc, si, 2)) return;
 		pl.setPitch(90.0f);
 		if (pl.isOnGround()) { press(mc.options.jumpKey); return; }
 
@@ -402,7 +439,7 @@ public final class Builder {
 		for (int i = 0; i < 36; i++) {
 			ItemStack st = inv.getStack(i);
 			if (!st.isEmpty() && st.contains(DataComponentTypes.FOOD)) {
-				if (!selectSlotIndex(mc, i)) return true;
+				if (!selectSlotIndex(mc, i, 3)) return true;
 				press(mc.options.useKey);
 				return true;
 			}
@@ -442,13 +479,15 @@ public final class Builder {
 	// ------------------------------------------------------------------ inventario
 
 	/** Seleziona lo slot (0-35). Se e' nello zaino lo scambia in mano e ritorna false (riprova al prossimo tick). */
-	private boolean selectSlotIndex(MinecraftClient mc, int invIndex) {
+	private boolean selectSlotIndex(MinecraftClient mc, int invIndex, int hotbarTarget) {
 		PlayerInventory inv = mc.player.getInventory();
 		if (invIndex < 9) {
 			inv.setSelectedSlot(invIndex);
 			return true;
 		}
-		mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, invIndex, inv.getSelectedSlot(), SlotActionType.SWAP, mc.player);
+		// slot fissi in hotbar (0 attrezzo, 1 blocchi, 2 scaffolding, 3 cibo): niente va e vieni di scambi
+		inv.setSelectedSlot(hotbarTarget);
+		mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, invIndex, hotbarTarget, SlotActionType.SWAP, mc.player);
 		return false;
 	}
 
