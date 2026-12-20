@@ -116,8 +116,7 @@ public final class Builder {
 	/** Cammina verso il prossimo blocco da costruire finche' non e' a portata. */
 	private void walkToward(MinecraftClient mc, BlockPos target) {
 		Vec3d t = Vec3d.ofCenter(target);
-		Vec3d p = mc.player.getPos();
-		double dx = t.x - p.x, dz = t.z - p.z;
+		double dx = t.x - mc.player.getX(), dz = t.z - mc.player.getZ();
 		if (Math.sqrt(dx * dx + dz * dz) < 1.5) {
 			if (farWarn-- <= 0) {
 				farWarn = 100;
