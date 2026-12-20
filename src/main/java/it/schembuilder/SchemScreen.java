@@ -64,6 +64,9 @@ public final class SchemScreen extends Screen {
 		}).dimensions(cx + 2, by, 118, 20).build());
 
 		by += 24;
+		addDrawableChild(ButtonWidget.builder(Text.literal("Imposta origine (mirino)"), b -> { close(); SchemBuilderClient.setOrigin(); })
+				.dimensions(cx - 120, by, 240, 20).build());
+		by += 24;
 		addDrawableChild(ButtonWidget.builder(Text.literal("Materiali"), b -> SchemBuilderClient.materials())
 				.dimensions(cx - 120, by, 76, 20).build());
 		addDrawableChild(ButtonWidget.builder(Text.literal("AVVIA"), b -> {

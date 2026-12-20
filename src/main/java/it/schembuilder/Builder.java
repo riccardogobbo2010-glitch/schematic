@@ -2,6 +2,7 @@ package it.schembuilder;
 
 import net.minecraft.block.BlockState;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.KeyBinding;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -10,6 +11,8 @@ import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
 
@@ -34,6 +37,8 @@ public final class Builder {
 	private int idx;
 	private int cooldown;
 	private int farWarn;
+	private boolean walking;
+	private int stepAside;
 	private BlockPos breaking;
 	private int breakTicks;
 	private final Set<BlockPos> skipped = new HashSet<>();
@@ -41,10 +46,10 @@ public final class Builder {
 	public boolean isRunning() { return running; }
 	public Schematic schematic() { return schem; }
 
-	public void start(MinecraftClient mc, Schematic s) {
+	public void start(MinecraftClient mc, Schematic s, BlockPos customOrigin) {
 		this.schem = s;
 		this.order = s.blocks();
-		this.origin = mc.player.getBlockPos();
+		this.origin = customOrigin != null ? customOrigin : mc.player.getBlockPos();
 		this.idx = 0;
 		this.cooldown = 0;
 		this.skipped.clear();
@@ -57,6 +62,7 @@ public final class Builder {
 	public void stop(MinecraftClient mc, String reason) {
 		if (!running) return;
 		running = false;
+		releaseKeys(mc);
 		buyer.cancel(mc);
 		msg(mc, "Build fermato: " + reason);
 	}
@@ -68,26 +74,74 @@ public final class Builder {
 		if (buyer.isActive()) { buyer.tick(mc); return; }
 		if (buyer.failure() != null) { String f = buyer.failure(); stop(mc, "acquisto fallito: " + f); return; }
 
-		if (cooldown-- > 0) return;
-		cooldown = Config.get().tickDelay;
-
 		while (idx < order.size() && isDone(mc, order.get(idx))) idx++;
 		if (idx >= order.size()) { stop(mc, "completato"); return; }
 
-		boolean reachableFound = false;
+		double reach = Config.get().reach;
 		int limit = Math.min(order.size(), idx + 2048);
+		boolean anyReach = false;
+		for (int i = idx; i < limit; i++) {
+			Schematic.Entry e = order.get(i);
+			if (isDone(mc, e)) continue;
+			BlockPos pos = origin.add(e.x(), e.y(), e.z());
+			if (mc.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) <= reach) { anyReach = true; break; }
+		}
+
+		releaseKeys(mc);
+
+		if (!anyReach) {
+			Schematic.Entry e = order.get(idx);
+			walkToward(mc, origin.add(e.x(), e.y(), e.z()));
+			return;
+		}
+
+		if (stepAside > 0) {
+			stepAside--;
+			press(mc.options.backKey);
+			return;
+		}
+
+		if (cooldown-- > 0) return;
+		cooldown = Config.get().tickDelay;
+
 		for (int i = idx; i < limit; i++) {
 			Schematic.Entry e = order.get(i);
 			BlockPos pos = origin.add(e.x(), e.y(), e.z());
 			if (skipped.contains(pos) || isDone(mc, e)) continue;
-			if (mc.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > Config.get().reach) continue;
-			reachableFound = true;
+			if (mc.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > reach) continue;
 			if (act(mc, e, pos)) return;
 		}
-		if (!reachableFound && farWarn-- <= 0) {
-			farWarn = 60;
-			msg(mc, "Nessun blocco in raggio: avvicinati alla zona di costruzione.");
+	}
+
+	/** Cammina verso il prossimo blocco da costruire finche' non e' a portata. */
+	private void walkToward(MinecraftClient mc, BlockPos target) {
+		Vec3d t = Vec3d.ofCenter(target);
+		Vec3d p = mc.player.getPos();
+		double dx = t.x - p.x, dz = t.z - p.z;
+		if (Math.sqrt(dx * dx + dz * dz) < 1.5) {
+			if (farWarn-- <= 0) {
+				farWarn = 100;
+				msg(mc, "Il prossimo blocco e' troppo in alto/basso per raggiungerlo da qui: sistemati in verticale (scala, pilastro) e riprende da solo.");
+			}
+			return;
 		}
+		float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
+		mc.player.setYaw(yaw);
+		press(mc.options.forwardKey);
+		if (mc.player.horizontalCollision && mc.player.isOnGround()) press(mc.options.jumpKey);
+	}
+
+	private void press(KeyBinding k) {
+		k.setPressed(true);
+		walking = true;
+	}
+
+	private void releaseKeys(MinecraftClient mc) {
+		if (!walking) return;
+		mc.options.forwardKey.setPressed(false);
+		mc.options.backKey.setPressed(false);
+		mc.options.jumpKey.setPressed(false);
+		walking = false;
 	}
 
 	private boolean isDone(MinecraftClient mc, Schematic.Entry e) {
@@ -129,6 +183,8 @@ public final class Builder {
 			return true;
 		}
 		inv.setSelectedSlot(slot);
+
+		if (mc.player.getBoundingBox().intersects(new Box(pos))) { stepAside = 10; return true; }
 
 		// 4) piazzare contro un blocco vicino
 		for (Direction d : Direction.values()) {

@@ -11,6 +11,9 @@ import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.item.Item;
 import net.minecraft.text.Text;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.Identifier;
 import org.lwjgl.glfw.GLFW;
 
@@ -21,6 +24,7 @@ public final class SchemBuilderClient implements ClientModInitializer {
 	public static final Builder BUILDER = new Builder();
 	public static Schematic loaded;
 	private static boolean openGui;
+	public static BlockPos customOrigin;
 
 	@Override
 	public void onInitializeClient() {
@@ -52,6 +56,7 @@ public final class SchemBuilderClient implements ClientModInitializer {
 						if (!p.startsWith(dir)) { say("Percorso non valido"); return 0; }
 						return load(p) ? 1 : 0;
 					})))
+				.then(ClientCommandManager.literal("origin").executes(ctx -> { setOrigin(); return 1; }))
 				.then(ClientCommandManager.literal("materials").executes(ctx -> { materials(); return 1; }))
 				.then(ClientCommandManager.literal("start").executes(ctx -> { start(); return 1; }))
 				.then(ClientCommandManager.literal("stop").executes(ctx -> {
@@ -91,7 +96,20 @@ public final class SchemBuilderClient implements ClientModInitializer {
 	public static void start() {
 		MinecraftClient mc = MinecraftClient.getInstance();
 		if (loaded == null) { say("Carica prima una schematica"); return; }
-		BUILDER.start(mc, loaded);
+		BUILDER.start(mc, loaded, customOrigin);
+	}
+
+	/** Imposta l'angolo (0,0,0) sul blocco libero davanti al blocco che stai guardando. */
+	public static void setOrigin() {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (mc.crosshairTarget != null && mc.crosshairTarget.getType() == HitResult.Type.BLOCK) {
+			BlockHitResult h = (BlockHitResult) mc.crosshairTarget;
+			customOrigin = h.getBlockPos().offset(h.getSide());
+			say("Origine impostata su " + customOrigin.toShortString() + " (la schematica cresce verso +X, +Y, +Z)");
+		} else {
+			customOrigin = null;
+			say("Nessun blocco guardato: origine = dove ti trovi quando avvii");
+		}
 	}
 
 	public static void say(String s) {
