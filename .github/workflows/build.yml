@@ -3,6 +3,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -16,7 +19,9 @@ jobs:
         with:
           gradle-version: current
       - run: gradle build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: schembuilder-jar
-          path: build/libs/schembuilder-*[0-9].jar
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          JAR=$(ls build/libs/schembuilder-*[0-9].jar | head -n1)
+          gh release create "v1.1.0-${{ github.run_number }}" "$JAR" --title "SchemBuilder 1.21.11 (build ${{ github.run_number }})" --notes "Metti questo jar in mods insieme a Fabric API 1.21.11"
