@@ -14,6 +14,12 @@ public final class Config {
 
 	/** Tick di attesa tra un'azione e l'altra (20 tick = 1 s). */
 	public int tickDelay = 3;
+	/** Si ferma se la vita scende sotto questo valore (20 = 10 cuori). */
+	public float minHealth = 8;
+	/** Mangia quando la fame scende a questo livello o meno (max 20). */
+	public int eatBelow = 14;
+	/** Butta i rifiuti di scavo quando restano al massimo tanti slot liberi. */
+	public int minFreeSlots = 3;
 	/** Distanza massima per rompere/piazzare. */
 	public double reach = 4.5;
 	/** Cartella schematiche (relativa alla cartella di gioco). */

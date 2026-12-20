@@ -1,19 +1,26 @@
 package it.schembuilder;
 
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.GameMenuScreen;
+import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
+import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
+import net.minecraft.component.DataComponentTypes;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
 import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
-import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
 import java.util.HashMap;
@@ -23,25 +30,43 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Costruisce la schematica strato per strato: rompe i blocchi che ostacolano, compra i materiali
- * mancanti all'asta (via AuctionBuyer) e piazza i blocchi. Si ferma subito con stop().
- * Limiti v1: ignora le proprieta' dei blocchi (rotazioni, mezzi blocchi); serve restare entro il raggio d'azione.
+ * Costruttore autonomo: cammina, rompe gli ostacoli, sale con pilastri, compra i materiali all'asta,
+ * mangia, butta i rifiuti di scavo e piazza i blocchi. Si ferma da solo se la vita e' bassa, se resta
+ * bloccato per troppo tempo o a fine lavoro. Si interrompe subito con stop().
+ * Limiti: ignora le proprieta' dei blocchi (rotazioni, mezzi blocchi); nessun pathfinding avanzato.
  */
 public final class Builder {
 	public final AuctionBuyer buyer = new AuctionBuyer();
+
+	/** Blocchi usati come scaffolding per salire. */
+	private static final Set<Item> SCAFFOLD = Set.of(Items.COBBLESTONE, Items.DIRT, Items.NETHERRACK, Items.STONE, Items.COBBLED_DEEPSLATE);
+	/** Unici oggetti che il bot butta via: i rifiuti tipici dello scavo. Mai nient'altro. */
+	private static final Set<Item> JUNK = Set.of(Items.DIRT, Items.COARSE_DIRT, Items.ROOTED_DIRT, Items.COBBLESTONE, Items.STONE,
+			Items.DEEPSLATE, Items.COBBLED_DEEPSLATE, Items.GRAVEL, Items.SAND, Items.ANDESITE, Items.DIORITE, Items.GRANITE,
+			Items.TUFF, Items.NETHERRACK, Items.FLINT, Items.WHEAT_SEEDS, Items.STICK);
 
 	private boolean running;
 	private Schematic schem;
 	private BlockPos origin;
 	private List<Schematic.Entry> order;
+	private final Map<Long, Block> want = new HashMap<>();
+	private Set<Item> materials = new HashSet<>();
+	private final Set<BlockPos> scaffold = new HashSet<>();
+	private final Set<BlockPos> skipped = new HashSet<>();
+
 	private int idx;
 	private int cooldown;
 	private int farWarn;
+	private int now;
+	private int lastActivity;
+	private Vec3d lastPos = Vec3d.ZERO;
 	private boolean walking;
 	private int stepAside;
+	private int stuck;
+	private int strafe;
+	private int strafeDir = 1;
 	private BlockPos breaking;
 	private int breakTicks;
-	private final Set<BlockPos> skipped = new HashSet<>();
 
 	public boolean isRunning() { return running; }
 	public Schematic schematic() { return schem; }
@@ -52,11 +77,19 @@ public final class Builder {
 		this.origin = customOrigin != null ? customOrigin : mc.player.getBlockPos();
 		this.idx = 0;
 		this.cooldown = 0;
+		this.now = 0;
+		this.lastActivity = 0;
+		this.lastPos = mc.player.getEntityPos();
 		this.skipped.clear();
+		this.scaffold.clear();
+		this.want.clear();
+		for (Schematic.Entry e : order) want.put(origin.add(e.x(), e.y(), e.z()).asLong(), e.block());
+		this.materials = new HashSet<>(s.materials().keySet());
 		this.breaking = null;
 		this.buyer.spent = 0;
 		this.running = true;
-		msg(mc, "Build avviato su " + origin.toShortString() + " (" + order.size() + " blocchi). Premi il tasto stop o /schem stop per interrompere.");
+		mc.options.pauseOnLostFocus = false; // non mettere in pausa se esci dalla finestra
+		msg(mc, "Build avviato su " + origin.toShortString() + " (" + order.size() + " blocchi). Tasto K o /schem stop per fermare.");
 	}
 
 	public void stop(MinecraftClient mc, String reason) {
@@ -69,13 +102,41 @@ public final class Builder {
 
 	public void tick(MinecraftClient mc) {
 		if (!running) return;
-		if (mc.player == null || mc.world == null || mc.interactionManager == null) { running = false; return; }
+		ClientPlayerEntity pl = mc.player;
+		if (pl == null || mc.world == null || mc.interactionManager == null) { running = false; return; }
+		now++;
 
-		if (buyer.isActive()) { buyer.tick(mc); return; }
-		if (buyer.failure() != null) { String f = buyer.failure(); stop(mc, "acquisto fallito: " + f); return; }
+		if (pl.getHealth() <= 0) { stop(mc, "sei morto"); return; }
+		if (pl.getHealth() < Config.get().minHealth) { stop(mc, "vita bassa (" + (int) pl.getHealth() + ")"); return; }
+
+		if (buyer.isActive()) { buyer.tick(mc); lastActivity = now; return; }
+		if (buyer.failure() != null) { stop(mc, "acquisto fallito: " + buyer.failure()); return; }
+
+		// schermate: chiudi menu pausa e contenitori rimasti aperti, aspetta se c'e' la chat
+		if (mc.currentScreen instanceof GameMenuScreen) mc.setScreen(null);
+		else if (mc.currentScreen instanceof GenericContainerScreen) pl.closeHandledScreen();
+		else if (mc.currentScreen != null) { releaseKeys(mc); return; }
+
+		releaseKeys(mc);
+
+		// watchdog: se non c'e' attivita' per 60 secondi, ferma
+		if (now % 20 == 0) {
+			Vec3d p = pl.getEntityPos();
+			if (p.distanceTo(lastPos) > 0.3) lastActivity = now;
+			lastPos = p;
+		}
+		if (now - lastActivity > 1200) { stop(mc, "bloccato da 60 secondi (nessun progresso)"); return; }
+
+		if (eat(mc)) { lastActivity = now; return; }
+		if (dropJunk(mc)) { lastActivity = now; return; }
 
 		while (idx < order.size() && isDone(mc, order.get(idx))) idx++;
-		if (idx >= order.size()) { stop(mc, "completato"); return; }
+		if (idx >= order.size()) {
+			if (cleanup(mc)) { lastActivity = now; return; }
+			pl.playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0f, 1.0f);
+			stop(mc, "COMPLETATO");
+			return;
+		}
 
 		double reach = Config.get().reach;
 		int limit = Math.min(order.size(), idx + 2048);
@@ -84,14 +145,12 @@ public final class Builder {
 			Schematic.Entry e = order.get(i);
 			if (isDone(mc, e)) continue;
 			BlockPos pos = origin.add(e.x(), e.y(), e.z());
-			if (mc.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) <= reach) { anyReach = true; break; }
+			if (pl.getEyePos().distanceTo(Vec3d.ofCenter(pos)) <= reach) { anyReach = true; break; }
 		}
-
-		releaseKeys(mc);
 
 		if (!anyReach) {
 			Schematic.Entry e = order.get(idx);
-			walkToward(mc, origin.add(e.x(), e.y(), e.z()));
+			approach(mc, origin.add(e.x(), e.y(), e.z()));
 			return;
 		}
 
@@ -108,40 +167,12 @@ public final class Builder {
 			Schematic.Entry e = order.get(i);
 			BlockPos pos = origin.add(e.x(), e.y(), e.z());
 			if (skipped.contains(pos) || isDone(mc, e)) continue;
-			if (mc.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > reach) continue;
-			if (act(mc, e, pos)) return;
+			if (pl.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > reach) continue;
+			if (act(mc, e, pos)) { lastActivity = now; return; }
 		}
 	}
 
-	/** Cammina verso il prossimo blocco da costruire finche' non e' a portata. */
-	private void walkToward(MinecraftClient mc, BlockPos target) {
-		Vec3d t = Vec3d.ofCenter(target);
-		double dx = t.x - mc.player.getX(), dz = t.z - mc.player.getZ();
-		if (Math.sqrt(dx * dx + dz * dz) < 1.5) {
-			if (farWarn-- <= 0) {
-				farWarn = 100;
-				msg(mc, "Il prossimo blocco e' troppo in alto/basso per raggiungerlo da qui: sistemati in verticale (scala, pilastro) e riprende da solo.");
-			}
-			return;
-		}
-		float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
-		mc.player.setYaw(yaw);
-		press(mc.options.forwardKey);
-		if (mc.player.horizontalCollision && mc.player.isOnGround()) press(mc.options.jumpKey);
-	}
-
-	private void press(KeyBinding k) {
-		k.setPressed(true);
-		walking = true;
-	}
-
-	private void releaseKeys(MinecraftClient mc) {
-		if (!walking) return;
-		mc.options.forwardKey.setPressed(false);
-		mc.options.backKey.setPressed(false);
-		mc.options.jumpKey.setPressed(false);
-		walking = false;
-	}
+	// ------------------------------------------------------------------ azioni
 
 	private boolean isDone(MinecraftClient mc, Schematic.Entry e) {
 		BlockPos pos = origin.add(e.x(), e.y(), e.z());
@@ -156,9 +187,8 @@ public final class Builder {
 		if (!bs.isAir() && !bs.isReplaceable()) {
 			if (bs.getHardness(mc.world, pos) < 0) { skipped.add(pos); return false; }
 			if (!pos.equals(breaking)) { breaking = pos; breakTicks = 0; }
-			if (++breakTicks > 200) { skipped.add(pos); breaking = null; return false; }
-			mc.interactionManager.updateBlockBreakingProgress(pos, Direction.UP);
-			mc.player.swingHand(Hand.MAIN_HAND);
+			if (++breakTicks > 300) { skipped.add(pos); breaking = null; return false; }
+			breakBlock(mc, pos);
 			cooldown = 0;
 			return true;
 		}
@@ -176,16 +206,12 @@ public final class Builder {
 		}
 
 		// 3) mettere l'oggetto in mano
-		PlayerInventory inv = mc.player.getInventory();
-		if (slot >= 9) {
-			mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, slot, inv.getSelectedSlot(), SlotActionType.SWAP, mc.player);
-			return true;
-		}
-		inv.setSelectedSlot(slot);
+		if (!selectSlotIndex(mc, slot)) return true;
 
+		// 4) non piazzare dentro se stessi
 		if (mc.player.getBoundingBox().intersects(new Box(pos))) { stepAside = 10; return true; }
 
-		// 4) piazzare contro un blocco vicino
+		// 5) piazzare contro un blocco vicino
 		for (Direction d : Direction.values()) {
 			BlockPos np = pos.offset(d);
 			BlockState ns = mc.world.getBlockState(np);
@@ -199,6 +225,211 @@ public final class Builder {
 		return false; // nessun appoggio: riprova quando i vicini sono stati piazzati
 	}
 
+	private void breakBlock(MinecraftClient mc, BlockPos pos) {
+		BlockState bs = mc.world.getBlockState(pos);
+		int best = -1;
+		float bestSpeed = 1.0f;
+		PlayerInventory inv = mc.player.getInventory();
+		for (int i = 0; i < 36; i++) {
+			ItemStack st = inv.getStack(i);
+			if (st.isEmpty()) continue;
+			float sp = st.getMiningSpeedMultiplier(bs);
+			if (sp > bestSpeed) { bestSpeed = sp; best = i; }
+		}
+		if (best >= 0 && !selectSlotIndex(mc, best)) return;
+		mc.interactionManager.updateBlockBreakingProgress(pos, Direction.UP);
+		mc.player.swingHand(Hand.MAIN_HAND);
+	}
+
+	// ------------------------------------------------------------------ movimento
+
+	private void approach(MinecraftClient mc, BlockPos target) {
+		ClientPlayerEntity pl = mc.player;
+		Vec3d t = Vec3d.ofCenter(target);
+		double dx = t.x - pl.getX(), dz = t.z - pl.getZ();
+		double hd = Math.sqrt(dx * dx + dz * dz);
+		double vy = t.y - pl.getEyeY();
+
+		if (hd > 2.5) { walkToward(mc, t); return; }
+		if (vy > 0) { pillar(mc); lastActivity = now; return; }
+
+		// bersaglio piu' in basso: scava sotto i piedi (mai blocchi della schematica)
+		BlockPos below = pl.getBlockPos().down();
+		BlockState bs = mc.world.getBlockState(below);
+		if (!bs.isAir() && !want.containsKey(below.asLong()) && bs.getHardness(mc.world, below) >= 0) {
+			breakBlock(mc, below);
+			lastActivity = now;
+			return;
+		}
+		if (farWarn-- <= 0) {
+			farWarn = 100;
+			msg(mc, "Non riesco a raggiungere il prossimo blocco da qui.");
+		}
+	}
+
+	private void walkToward(MinecraftClient mc, Vec3d t) {
+		ClientPlayerEntity pl = mc.player;
+		double dx = t.x - pl.getX(), dz = t.z - pl.getZ();
+		float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f;
+		pl.setYaw(yaw);
+		press(mc.options.forwardKey);
+
+		if (strafe > 0) {
+			strafe--;
+			press(strafeDir > 0 ? mc.options.leftKey : mc.options.rightKey);
+		}
+
+		if (!pl.horizontalCollision) { stuck = 0; return; }
+		stuck++;
+		if (stuck <= 8) {
+			if (pl.isOnGround()) press(mc.options.jumpKey);
+			return;
+		}
+		// bloccato da un muro: rompi quello che non fa parte della schematica, altrimenti aggira
+		Direction dir = Direction.fromRotation(yaw);
+		BlockPos f = pl.getBlockPos().offset(dir);
+		boolean protectedBlock = false;
+		for (int dy = 0; dy < 2; dy++) {
+			BlockPos b = f.up(dy);
+			BlockState bs = mc.world.getBlockState(b);
+			if (bs.isAir() || bs.isReplaceable() || bs.getHardness(mc.world, b) < 0) continue;
+			Block w = want.get(b.asLong());
+			if (w != null && bs.isOf(w)) { protectedBlock = true; continue; }
+			breakBlock(mc, b);
+			lastActivity = now;
+			return;
+		}
+		if (protectedBlock && strafe == 0) {
+			strafe = 25;
+			strafeDir = -strafeDir;
+		} else if (pl.isOnGround()) {
+			press(mc.options.jumpKey);
+		}
+	}
+
+	/** Sale di un blocco alla volta piazzando scaffolding sotto i piedi. */
+	private void pillar(MinecraftClient mc) {
+		ClientPlayerEntity pl = mc.player;
+		int si = findScaffold(pl.getInventory(), true);
+		if (si < 0) si = findScaffold(pl.getInventory(), false);
+		if (si < 0) {
+			msg(mc, "Mi serve un blocco per salire: compro cobblestone...");
+			buyer.request(Items.COBBLESTONE, 64);
+			return;
+		}
+		if (!selectSlotIndex(mc, si)) return;
+		pl.setPitch(90.0f);
+		if (pl.isOnGround()) { press(mc.options.jumpKey); return; }
+
+		BlockPos place = pl.getBlockPos().down();
+		BlockPos base = place.down();
+		if (!mc.world.getBlockState(place).isAir() || mc.world.getBlockState(base).isAir()) return;
+		if (pl.getBoundingBox().intersects(new Box(place))) return;
+		Vec3d hit = Vec3d.ofCenter(base).add(0, 0.5, 0);
+		mc.interactionManager.interactBlock(pl, Hand.MAIN_HAND, new BlockHitResult(hit, Direction.UP, base, false));
+		pl.swingHand(Hand.MAIN_HAND);
+		scaffold.add(place);
+	}
+
+	/** A fine lavoro: se sei sopra un pilastro, lo smonti scendendo. */
+	private boolean cleanup(MinecraftClient mc) {
+		scaffold.removeIf(p -> mc.world.getBlockState(p).isAir());
+		if (scaffold.isEmpty()) return false;
+		BlockPos below = mc.player.getBlockPos().down();
+		if (scaffold.contains(below)) {
+			mc.player.setPitch(90.0f);
+			breakBlock(mc, below);
+			return true;
+		}
+		scaffold.clear();
+		return false;
+	}
+
+	private void press(KeyBinding k) {
+		k.setPressed(true);
+		walking = true;
+	}
+
+	private void releaseKeys(MinecraftClient mc) {
+		if (!walking) return;
+		mc.options.forwardKey.setPressed(false);
+		mc.options.backKey.setPressed(false);
+		mc.options.leftKey.setPressed(false);
+		mc.options.rightKey.setPressed(false);
+		mc.options.jumpKey.setPressed(false);
+		mc.options.useKey.setPressed(false);
+		walking = false;
+	}
+
+	// ------------------------------------------------------------------ cibo e rifiuti
+
+	private boolean eat(MinecraftClient mc) {
+		ClientPlayerEntity pl = mc.player;
+		if (pl.getHungerManager().getFoodLevel() > Config.get().eatBelow && !pl.isUsingItem()) return false;
+		PlayerInventory inv = pl.getInventory();
+		for (int i = 0; i < 36; i++) {
+			ItemStack st = inv.getStack(i);
+			if (!st.isEmpty() && st.contains(DataComponentTypes.FOOD)) {
+				if (!selectSlotIndex(mc, i)) return true;
+				press(mc.options.useKey);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Se l'inventario e' quasi pieno butta via (solo) i rifiuti di scavo, guardando lontano dalla costruzione. */
+	private boolean dropJunk(MinecraftClient mc) {
+		ClientPlayerEntity pl = mc.player;
+		PlayerInventory inv = pl.getInventory();
+		int free = 0;
+		for (int i = 0; i < 36; i++) if (inv.getStack(i).isEmpty()) free++;
+		if (free > Config.get().minFreeSlots) return false;
+
+		int scaffoldKept = 0;
+		for (int i = 0; i < 36; i++) {
+			ItemStack st = inv.getStack(i);
+			if (st.isEmpty()) continue;
+			Item it = st.getItem();
+			if (!JUNK.contains(it) || materials.contains(it)) continue;
+			if (st.contains(DataComponentTypes.CUSTOM_NAME) || st.contains(DataComponentTypes.ENCHANTMENTS)) continue;
+			if (SCAFFOLD.contains(it) && scaffoldKept < 64) { scaffoldKept += st.getCount(); continue; }
+
+			// guarda lontano dal centro della schematica, cosi' gli oggetti non vengono raccolti di nuovo
+			double cx = origin.getX() + schem.sx() / 2.0, cz = origin.getZ() + schem.sz() / 2.0;
+			double dx = pl.getX() - cx, dz = pl.getZ() - cz;
+			pl.setYaw((float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90.0f);
+			pl.setPitch(0.0f);
+			int handlerSlot = i < 9 ? 36 + i : i;
+			mc.interactionManager.clickSlot(pl.playerScreenHandler.syncId, handlerSlot, 1, SlotActionType.THROW, pl);
+			return true;
+		}
+		return false;
+	}
+
+	// ------------------------------------------------------------------ inventario
+
+	/** Seleziona lo slot (0-35). Se e' nello zaino lo scambia in mano e ritorna false (riprova al prossimo tick). */
+	private boolean selectSlotIndex(MinecraftClient mc, int invIndex) {
+		PlayerInventory inv = mc.player.getInventory();
+		if (invIndex < 9) {
+			inv.setSelectedSlot(invIndex);
+			return true;
+		}
+		mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, invIndex, inv.getSelectedSlot(), SlotActionType.SWAP, mc.player);
+		return false;
+	}
+
+	private int findScaffold(PlayerInventory inv, boolean excludeMaterials) {
+		for (int i = 0; i < 36; i++) {
+			ItemStack s = inv.getStack(i);
+			if (s.isEmpty() || !SCAFFOLD.contains(s.getItem())) continue;
+			if (excludeMaterials && materials.contains(s.getItem())) continue;
+			return i;
+		}
+		return -1;
+	}
+
 	private int remaining(MinecraftClient mc, Item item) {
 		int n = 0;
 		for (int i = idx; i < order.size(); i++) {
@@ -210,7 +441,6 @@ public final class Builder {
 	}
 
 	private static int findSlot(PlayerInventory inv, Item item) {
-		// preferisce la hotbar
 		for (int i = 0; i < 36; i++) {
 			ItemStack s = inv.getStack(i);
 			if (!s.isEmpty() && s.isOf(item)) return i;
@@ -232,7 +462,7 @@ public final class Builder {
 		Map<Item, Integer> need = new HashMap<>();
 		for (Schematic.Entry e : s.blocks()) {
 			Item it = e.block().asItem();
-			if (it == net.minecraft.item.Items.AIR) continue;
+			if (it == Items.AIR) continue;
 			if (mc.world != null && mc.world.getBlockState(org.add(e.x(), e.y(), e.z())).isOf(e.block())) continue;
 			need.merge(it, 1, Integer::sum);
 		}
