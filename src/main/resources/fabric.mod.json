@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "schembuilder",
+  "version": "${version}",
+  "name": "SchemBuilder",
+  "description": "Costruisce schematiche, compra i materiali mancanti all'asta al prezzo piu basso, interrompibile in ogni momento.",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["it.schembuilder.SchemBuilderClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.1",
+    "fabric-api": "*",
+    "minecraft": "~1.21.11",
+    "java": ">=21"
+  }
+}
