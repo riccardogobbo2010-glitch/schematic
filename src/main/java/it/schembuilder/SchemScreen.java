@@ -126,7 +126,7 @@ public final class SchemScreen extends Screen {
 
 	/** Chiamato da Minecraft quando trascini file sulla finestra. */
 	@Override
-	public void filesDragged(List<Path> paths) {
+	public void onFilesDropped(List<Path> paths) {
 		for (Path p : paths) importFile(p);
 	}
 
