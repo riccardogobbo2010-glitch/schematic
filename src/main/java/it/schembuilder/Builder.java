@@ -286,7 +286,7 @@ public final class Builder {
 			return;
 		}
 		// bloccato da un muro: rompi quello che non fa parte della schematica, altrimenti aggira
-		Direction dir = Direction.fromRotation(yaw);
+		Direction dir = Direction.fromHorizontalDegrees(yaw);
 		BlockPos f = pl.getBlockPos().offset(dir);
 		boolean protectedBlock = false;
 		for (int dy = 0; dy < 2; dy++) {
