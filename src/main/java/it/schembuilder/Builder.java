@@ -2,6 +2,7 @@ package it.schembuilder;
 
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
@@ -23,6 +24,8 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -73,7 +76,18 @@ public final class Builder {
 
 	public void start(MinecraftClient mc, Schematic s, BlockPos customOrigin) {
 		this.schem = s;
-		this.order = s.blocks();
+		List<Schematic.Entry> clear = new ArrayList<>(), build = new ArrayList<>();
+		for (Schematic.Entry e : s.blocks()) {
+			if (e.block() == Blocks.AIR) { if (Config.get().clearAir) clear.add(e); }
+			else build.add(e);
+		}
+		// prima si scava dall'alto verso il basso, poi si costruisce dal basso verso l'alto
+		clear.sort(Comparator.<Schematic.Entry>comparingInt(Schematic.Entry::y).reversed()
+				.thenComparingInt(Schematic.Entry::z).thenComparingInt(Schematic.Entry::x));
+		List<Schematic.Entry> all = new ArrayList<>(clear.size() + build.size());
+		all.addAll(clear);
+		all.addAll(build);
+		this.order = all;
 		this.origin = customOrigin != null ? customOrigin : mc.player.getBlockPos();
 		this.idx = 0;
 		this.cooldown = 0;
@@ -89,7 +103,7 @@ public final class Builder {
 		this.buyer.spent = 0;
 		this.running = true;
 		mc.options.pauseOnLostFocus = false; // non mettere in pausa se esci dalla finestra
-		msg(mc, "Build avviato su " + origin.toShortString() + " (" + order.size() + " blocchi). Tasto K o /schem stop per fermare.");
+		msg(mc, "Build avviato su " + origin.toShortString() + " (" + build.size() + " blocchi, " + clear.size() + " celle da liberare). Tasto K o /schem stop per fermare.");
 	}
 
 	public void stop(MinecraftClient mc, String reason) {
@@ -176,7 +190,10 @@ public final class Builder {
 
 	private boolean isDone(MinecraftClient mc, Schematic.Entry e) {
 		BlockPos pos = origin.add(e.x(), e.y(), e.z());
-		return skipped.contains(pos) || mc.world.getBlockState(pos).isOf(e.block());
+		if (skipped.contains(pos)) return true;
+		BlockState bs = mc.world.getBlockState(pos);
+		if (e.block() == Blocks.AIR) return bs.isAir() || bs.isReplaceable();
+		return bs.isOf(e.block());
 	}
 
 	/** @return true se ha fatto (o sta aspettando) qualcosa in questo tick. */
@@ -186,6 +203,11 @@ public final class Builder {
 		// 1) fare posto: rompere cio' che c'e' al posto del blocco
 		if (!bs.isAir() && !bs.isReplaceable()) {
 			if (bs.getHardness(mc.world, pos) < 0) { skipped.add(pos); return false; }
+			if (bs.hasBlockEntity()) { // casse, spawner, ecc.: mai rompere
+				skipped.add(pos);
+				msg(mc, "Ignoro un blocco speciale a " + pos.toShortString() + " (cassa/spawner...)");
+				return false;
+			}
 			if (!pos.equals(breaking)) { breaking = pos; breakTicks = 0; }
 			if (++breakTicks > 300) { skipped.add(pos); breaking = null; return false; }
 			breakBlock(mc, pos);
@@ -193,6 +215,7 @@ public final class Builder {
 			return true;
 		}
 		breaking = null;
+		if (e.block() == Blocks.AIR) return false;
 
 		// 2) servono materiali?
 		Item item = e.block().asItem();
@@ -250,13 +273,21 @@ public final class Builder {
 		double hd = Math.sqrt(dx * dx + dz * dz);
 		double vy = t.y - pl.getEyeY();
 
-		if (hd > 2.5) { walkToward(mc, t); return; }
-		if (vy > 0) { pillar(mc); lastActivity = now; return; }
+		if (vy > 0) {
+			if (hd > 2.5) { walkToward(mc, t); return; }
+			pillar(mc);
+			lastActivity = now;
+			return;
+		}
+		// bersaglio allo stesso livello o piu' in basso
+		if (hd > 2.5 || Math.abs(vy) <= 3.0 || hd > 0.8) { walkToward(mc, t); return; }
 
-		// bersaglio piu' in basso: scava sotto i piedi (mai blocchi della schematica)
+		// sopra il punto da scavare: scava sotto i piedi (mai blocchi veri della schematica)
 		BlockPos below = pl.getBlockPos().down();
 		BlockState bs = mc.world.getBlockState(below);
-		if (!bs.isAir() && !want.containsKey(below.asLong()) && bs.getHardness(mc.world, below) >= 0) {
+		Block w = want.get(below.asLong());
+		boolean protectedBlock = w != null && w != Blocks.AIR;
+		if (!bs.isAir() && !protectedBlock && !bs.hasBlockEntity() && bs.getHardness(mc.world, below) >= 0) {
 			breakBlock(mc, below);
 			lastActivity = now;
 			return;
@@ -294,7 +325,8 @@ public final class Builder {
 			BlockState bs = mc.world.getBlockState(b);
 			if (bs.isAir() || bs.isReplaceable() || bs.getHardness(mc.world, b) < 0) continue;
 			Block w = want.get(b.asLong());
-			if (w != null && bs.isOf(w)) { protectedBlock = true; continue; }
+			if (w != null && w != Blocks.AIR && bs.isOf(w)) { protectedBlock = true; continue; }
+			if (bs.hasBlockEntity()) { protectedBlock = true; continue; }
 			breakBlock(mc, b);
 			lastActivity = now;
 			return;

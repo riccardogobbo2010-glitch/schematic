@@ -77,7 +77,7 @@ public final class SchemBuilderClient implements ClientModInitializer {
 		try {
 			loaded = SchematicLoader.load(p);
 			say("Caricata " + loaded.name() + ": " + loaded.sx() + "x" + loaded.sy() + "x" + loaded.sz()
-					+ ", " + loaded.blocks().size() + " blocchi");
+					+ ", " + loaded.solidCount() + " blocchi");
 			return true;
 		} catch (Exception e) {
 			say("Errore: " + e.getMessage());

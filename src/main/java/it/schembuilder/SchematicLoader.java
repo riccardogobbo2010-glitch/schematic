@@ -89,7 +89,7 @@ public final class SchematicLoader {
 						else v = ((data[startLong] >>> offset) | (data[endLong] << (64 - offset))) & mask;
 						if (v >= blocks.length) continue;
 						Block b = blocks[(int) v];
-						if (b == Blocks.AIR || b == Blocks.CAVE_AIR || b == Blocks.VOID_AIR) continue;
+						if (b == Blocks.CAVE_AIR || b == Blocks.VOID_AIR) b = Blocks.AIR;
 						out.add(new Schematic.Entry(ox + x, oy + y, oz + z, b));
 					}
 		}
@@ -117,12 +117,11 @@ public final class SchematicLoader {
 				shift += 7;
 			}
 			Block b = pal.getOrDefault(v, Blocks.AIR);
-			if (b != Blocks.AIR && b != Blocks.CAVE_AIR && b != Blocks.VOID_AIR) {
-				int x = idx % w;
-				int z = (idx / w) % l;
-				int y = idx / (w * l);
-				out.add(new Schematic.Entry(x, y, z, b));
-			}
+			if (b == Blocks.CAVE_AIR || b == Blocks.VOID_AIR) b = Blocks.AIR;
+			int x = idx % w;
+			int z = (idx / w) % l;
+			int y = idx / (w * l);
+			out.add(new Schematic.Entry(x, y, z, b));
 			idx++;
 		}
 	}

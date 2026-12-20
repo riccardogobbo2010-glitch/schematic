@@ -139,7 +139,7 @@ public final class SchemScreen extends Screen {
 		ctx.drawCenteredTextWithShadow(textRenderer, title, width / 2, 14, 0xFFFFFFFF);
 		Schematic s = SchemBuilderClient.loaded;
 		String cur = s == null ? "Nessuna schematica caricata"
-				: s.name() + "  (" + s.sx() + "x" + s.sy() + "x" + s.sz() + ", " + s.blocks().size() + " blocchi)";
+				: s.name() + "  (" + s.sx() + "x" + s.sy() + "x" + s.sz() + ", " + s.solidCount() + " blocchi)";
 		ctx.drawCenteredTextWithShadow(textRenderer, Text.literal(cur), width / 2, 26, 0xFFAAFFAA);
 		ctx.drawCenteredTextWithShadow(textRenderer, Text.literal(status), width / 2, height - 20, 0xFFCCCCCC);
 	}

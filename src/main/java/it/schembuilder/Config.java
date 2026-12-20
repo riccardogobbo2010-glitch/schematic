@@ -20,6 +20,8 @@ public final class Config {
 	public int eatBelow = 14;
 	/** Butta i rifiuti di scavo quando restano al massimo tanti slot liberi. */
 	public int minFreeSlots = 3;
+	/** Se true scava/pulisce anche le celle vuote (aria) della schematica, es. interni e scantinati. */
+	public boolean clearAir = true;
 	/** Distanza massima per rompere/piazzare. */
 	public double reach = 4.5;
 	/** Cartella schematiche (relativa alla cartella di gioco). */
